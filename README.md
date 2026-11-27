@@ -44,7 +44,6 @@ Internet → Azure Load Balancer → NGINX Ingress (TLS) → Backend Service (Cl
 - **Readiness probes** — traffic only routed to pods that have connected to the database
 - **CI/CD pipeline** — automated build, scan, and deploy on every push to `main`
 - **Network micro-segmentation** — NetworkPolicies enforce least-privilege pod-to-pod communication
-- **Zero-credential secrets** — Azure Key Vault secrets injected at pod startup via the Secrets Store CSI Driver using federated identity — no passwords stored anywhere
 - **Observability stack** — Prometheus scrapes metrics cluster-wide; Grafana exposes pre-built Kubernetes dashboards at [grafana.k8.mohamedayman.work](https://grafana.k8.mohamedayman.work)
 
 ---
@@ -55,7 +54,7 @@ Internet → Azure Load Balancer → NGINX Ingress (TLS) → Backend Service (Cl
 
 **Headless Service for PostgreSQL** — uses `clusterIP: None` to give each pod a stable DNS entry (`postgres-0.postgres.resume.svc.cluster.local`), which is the correct pattern for StatefulSets.
 
-**Secrets managed by Azure Key Vault via Secrets Store CSI Driver** — no credentials are stored in the cluster. The CSI driver authenticates to Key Vault using a managed identity and federated identity credentials (OIDC) — no passwords or client secrets anywhere in the chain. At pod startup the driver fetches secrets from Key Vault and mounts them as an ephemeral volume, which Kubernetes then surfaces as environment variables. The `secret.yaml` file is gitignored and no longer needed for production.
+**Secrets managed by Azure Key Vault via Secrets Store CSI Driver** — no credentials are stored in the cluster. The CSI driver authenticates to Key Vault using a managed identity and federated identity credentials (OIDC). At startup the driver fetches secrets from Key Vault and mounts them as an cluster secrets, which Kubernetes then surfaces as environment variables. The `secret.yaml` file is gitignored and no longer needed for production.
 
 **Network micro-segmentation via NetworkPolicies** — a `deny-all` default policy blocks all pod-to-pod traffic in the `resume` namespace. Explicit allow policies then permit only the necessary paths: ingress controller → backend (ingress), backend → postgres on port 5432 (egress), and backend → kube-dns on UDP 53 for service discovery. This enforces least-privilege at the network layer — a compromised backend pod cannot reach anything beyond postgres. **Note that the network policy enforcer (Azure or Calico) must be explicitly stated during cluster creation. This cost me a lot of time!**
 
