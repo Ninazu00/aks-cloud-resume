@@ -13,26 +13,19 @@ spec:
     metadata:
       labels:
         app: postgres
+        azure.workload.identity/use: "true"
     spec:
+      serviceAccountName: postgres-sa
       containers:
         - name: postgres
           image: postgres:16
           env:
-            - name: POSTGRES_USER
-              valueFrom:
-                secretKeyRef:
-                  name: postgres-secret
-                  key: POSTGRES_USER
-            - name: POSTGRES_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: postgres-secret
-                  key: POSTGRES_PASSWORD
-            - name: POSTGRES_DB
-              valueFrom:
-                secretKeyRef:
-                  name: postgres-secret
-                  key: POSTGRES_DB
+            - name: POSTGRES_USER_FILE
+              value: /mnt/secrets/POSTGRES-USER
+            - name: POSTGRES_PASSWORD_FILE
+              value: /mnt/secrets/POSTGRES-PASSWORD
+            - name: POSTGRES_DB_FILE
+              value: /mnt/secrets/POSTGRES-DB
             - name: PGDATA
               value: /var/lib/postgresql/data/pgdata
           volumeMounts:
@@ -40,10 +33,19 @@ spec:
               mountPath: /var/lib/postgresql/data
             - name: init-script
               mountPath: /docker-entrypoint-initdb.d
+            - name: secrets-store
+              mountPath: /mnt/secrets
+              readOnly: true
       volumes:
         - name: init-script
           configMap:
             name: postgres-init
+        - name: secrets-store
+          csi:
+            driver: secrets-store.csi.k8s.io
+            readOnly: true
+            volumeAttributes:
+              secretProviderClass: azure-keyvault-postgres
   volumeClaimTemplates:
     - metadata:
         name: pgdata

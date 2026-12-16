@@ -1,12 +1,17 @@
 const express = require('express');
+const fs = require('fs');
 const path = require('path');
 const { Pool } = require('pg');
 const rateLimit = require('express-rate-limit');
 const app = express();
+app.set('trust proxy', 1);
 const port = 3000;
 const appName = process.env.APP_NAME;
+const databaseUrl = process.env.DATABASE_URL_FILE
+  ? fs.readFileSync(process.env.DATABASE_URL_FILE, 'utf8').trim()
+  : process.env.DATABASE_URL;
 const pool = new Pool({
-  connectionString: process.env.DATABASE_URL
+  connectionString: databaseUrl
 });
 
 const visitLimiter = rateLimit({

@@ -30,7 +30,7 @@ Internet → Azure Load Balancer → NGINX Ingress (TLS) → Backend Service (Cl
 | CI/CD | GitHub Actions |
 | Security Scanning | Trivy (image vulnerability scanning) |
 | Network Security | Kubernetes NetworkPolicies (micro-segmentation) |
-| Secrets Management | Azure Key Vault + Secrets Store CSI Driver |
+| Secrets Management | Azure Key Vault + Secrets Store CSI Driver (OIDC Workload Identity) |
 | Observability | Prometheus + Grafana (kube-prometheus-stack) |
 
 ---
@@ -38,13 +38,13 @@ Internet → Azure Load Balancer → NGINX Ingress (TLS) → Backend Service (Cl
 ## Features
 
 - **Visitor counter** — records each visit to PostgreSQL and displays a live count
-- **Rate limiting** — per-IP rate limiting on `/api/visit` via `express-rate-limit` (application layer) and NGINX ingress annotations (network layer)
+- **Rate limiting** — per-IP rate limiting via NGINX ingress annotations (`limit-rps: "10"`, `limit-burst-multiplier: "5"`, `limit-connections: "10"` on `/`) and `express-rate-limit` (`1 req/min` per client IP on `POST /api/visit` with `trust proxy: 1`)
 - **HTTPS** — TLS automatically provisioned and renewed by cert-manager
 - **3 backend replicas** — load balanced behind the NGINX ingress
-- **Readiness probes** — traffic only routed to pods that have connected to the database
-- **CI/CD pipeline** — automated build, scan, and deploy on every push to `main`
-- **Network micro-segmentation** — NetworkPolicies enforce least-privilege pod-to-pod communication
-- **Observability stack** — Prometheus scrapes metrics cluster-wide; Grafana exposes pre-built Kubernetes dashboards at [grafana.k8.mohamedayman.work](https://grafana.k8.mohamedayman.work)
+- **Readiness probes** — traffic only routed to pods that have responded healthy via PostgreSQL (`GET /api/visits`)
+- **CI/CD pipeline** — automated test, Trivy scan, ACR push, and AKS rollout on `main`
+- **Network micro-segmentation** — NetworkPolicies enforce default-deny with least-privilege pod-to-pod communication
+- **Observability stack** — Prometheus scrapes metrics cluster-wide; Grafana exposed pre-built Kubernetes dashboards at `grafana.k8.mohamedayman.work` while the AKS cluster was live (before migrating production hosting to ACA)
 
 ---
 
@@ -54,31 +54,39 @@ Internet → Azure Load Balancer → NGINX Ingress (TLS) → Backend Service (Cl
 
 **Headless Service for PostgreSQL** — uses `clusterIP: None` to give each pod a stable DNS entry (`postgres-0.postgres.resume.svc.cluster.local`), which is the correct pattern for StatefulSets.
 
-**Secrets managed by Azure Key Vault via Secrets Store CSI Driver** — no credentials are stored in the cluster. The CSI driver authenticates to Key Vault using a managed identity and federated identity credentials (OIDC). At startup the driver fetches secrets from Key Vault and mounts them as an cluster secrets, which Kubernetes then surfaces as environment variables. The `secret.yaml` file is gitignored and no longer needed for production.
+**Secrets managed by Azure Key Vault via direct `tmpfs` CSI mounts (no etcd Secrets)** — no static credentials are committed to Git or stored as Kubernetes `Secret` objects in etcd. Dedicated per-workload ServiceAccounts (`backend-sa` and `postgres-sa`) authenticate via Entra Workload Identity (OIDC), and separate `SecretProviderClass` resources (`azure-keyvault-backend` and `azure-keyvault-postgres`) mount only each workload's required secrets into an in-memory `tmpfs` volume at `/mnt/secrets` with `secretObjects` disabled. The Node.js backend reads `DATABASE_URL_FILE` (`/mnt/secrets/DATABASE-URL`), and PostgreSQL reads `POSTGRES_*_FILE` (`/mnt/secrets/POSTGRES-*`).
 
-**Network micro-segmentation via NetworkPolicies** — a `deny-all` default policy blocks all pod-to-pod traffic in the `resume` namespace. Explicit allow policies then permit only the necessary paths: ingress controller → backend (ingress), backend → postgres on port 5432 (egress), and backend → kube-dns on UDP 53 for service discovery. This enforces least-privilege at the network layer — a compromised backend pod cannot reach anything beyond postgres. **Note that the network policy enforcer (Azure or Calico) must be explicitly stated during cluster creation. This cost me a lot of time!**
+**Network micro-segmentation via NetworkPolicies** — a `deny-all` default policy blocks all pod-to-pod traffic in the `resume` namespace. Explicit allow policies then permit only the necessary paths: ingress controller → backend (ingress), backend → postgres on port 5432 (egress), and backend → kube-dns on UDP 53 for service discovery. This enforces least-privilege at the network layer — a compromised backend pod cannot reach anything beyond postgres. **Note that the network policy enforcer (Azure or Calico) must be explicitly enabled during cluster creation (`--network-plugin azure --network-policy calico`).**
 
-**Ingress-level rate limiting as defence-in-depth** — NGINX ingress annotations rate limit `/api` endpoints (5 req/s, burst of 15) independently of the application-layer `express-rate-limit`. Static assets are intentionally excluded to avoid blocking legitimate page loads. Two independent rate limiting layers mean the API is protected even if one layer is bypassed or fails.
+**Defence-in-depth rate limiting** — NGINX ingress enforces cluster-edge limits across `/` (`limit-rps: "10"`, `limit-burst-multiplier: "5"`, `limit-connections: "10"`), while `backend/server.js` sets `app.set('trust proxy', 1)` so `express-rate-limit` enforces `1 req/min` on `POST /api/visit` against the forwarded client IP rather than the ingress controller pod IP.
 
 ---
 
 ## Project Structure
 
 ```
-cloud-aks-resume/
+aks-cloud-resume/
+├── .github/
+│   └── workflows/
+│       ├── CI.yaml
+│       └── CD.yaml
 ├── backend/
-│   ├── server.js           # Express API + static file serving
+│   ├── server.js                  # Express API + static file serving + DATABASE_URL_FILE loader
 │   ├── package.json
-│   └── Dockerfile
+│   └── tests/api.test.js
 ├── frontend/
 │   ├── index.html
-│   └── js/main.js          # Calls /api/visit, falls back to /api/visits if rate limited
+│   ├── css/styles.css
+│   ├── images/favicon.png
+│   └── js/main.js                 # Calls /api/visit, falls back to /api/visits if rate limited
 ├── db/
 │   └── init.sql
 ├── k8s/
 │   ├── namespace.yaml
-│   ├── secret.yaml         # Gitignored — not committed
-│   ├── configmap.yaml      # Generated from db/init.sql
+│   ├── serviceaccount.yaml        # Workload Identity ServiceAccounts (backend-sa, postgres-sa)
+│   ├── secretproviderclass.yaml   # Split SecretProviderClasses (backend & postgres, no secretObjects)
+│   ├── secret.yaml                # Optional local Minikube override only (gitignored)
+│   ├── configmap.yaml             # Generated from db/init.sql
 │   ├── postgres-statefulset.yaml
 │   ├── postgres-service.yaml
 │   ├── backend-deployment.yaml
@@ -86,22 +94,26 @@ cloud-aks-resume/
 │   ├── clusterissuer.yaml
 │   ├── ingress.yaml
 │   ├── networkpolicy.yaml
-│   ├── secretproviderclass.yaml
-│   └── monitoring-values.yaml  # Helm values for kube-prometheus-stack
-└── docker-compose.yaml
+│   └── monitoring-values.yaml     # Helm values for kube-prometheus-stack
+├── Dockerfile
+└── Docker-compose.yaml
 ```
 
 ---
 
 ## Local Development
 
+Local development uses `Docker-compose.yaml` + `.env` via the `DATABASE_URL` environment variable fallback in `backend/server.js`:
+
 ```bash
 cp .env.example .env
-docker compose up --build
+docker compose -f Docker-compose.yaml up --build
 # Available at http://localhost:3001
 ```
 
 ## Minikube
+
+Because the AKS `k8s/` manifests mount secrets directly from Azure Key Vault via the Secrets Store CSI Driver and Workload Identity, local Minikube validation requires overriding those mounts with a local `k8s/secret.yaml` (gitignored) or env-var configuration (`DATABASE_URL` / `POSTGRES_*`) instead of `secretproviderclass.yaml`:
 
 ```bash
 minikube start
@@ -110,7 +122,7 @@ minikube docker-env --shell powershell | Invoke-Expression
 docker build -t resume-backend:latest .
 
 kubectl apply -f k8s/namespace.yaml
-kubectl apply -f k8s/secret.yaml
+kubectl apply -f k8s/secret.yaml   # local Minikube override only
 
 kubectl create configmap postgres-init \
   --from-file=init.sql=./db/init.sql \
@@ -118,10 +130,9 @@ kubectl create configmap postgres-init \
   --dry-run=client -o yaml > k8s/configmap.yaml
 kubectl apply -f k8s/configmap.yaml
 
-kubectl apply -f k8s/postgres-statefulset.yaml
 kubectl apply -f k8s/postgres-service.yaml
-kubectl apply -f k8s/backend-deployment.yaml
 kubectl apply -f k8s/backend-service.yaml
+# Apply locally adapted Deployment/StatefulSet using secret.yaml env vars, plus ingress.yaml
 kubectl apply -f k8s/ingress.yaml
 
 minikube tunnel
@@ -130,11 +141,29 @@ minikube tunnel
 
 ## AKS
 
+Provision the cluster with OIDC issuer, Workload Identity, the Azure Key Vault Secrets Store CSI Driver add-on, and Calico network policy enforcement enabled:
+
 ```bash
 az group create --name resume-rg --location <region>
 az aks create --resource-group resume-rg --name resume-aks \
-  --node-count 1 --node-vm-size Standard_B2s_v2 --generate-ssh-keys
+  --node-count 1 --node-vm-size Standard_B2s_v2 --generate-ssh-keys \
+  --enable-oidc-issuer --enable-workload-identity \
+  --enable-addons azure-keyvault-secrets-provider \
+  --network-plugin azure --network-policy calico
 az aks get-credentials --resource-group resume-rg --name resume-aks
+
+# Retrieve the cluster OIDC issuer URL and bind federated identity credentials
+OIDC_ISSUER=$(az aks show --resource-group resume-rg --name resume-aks --query "oidcIssuerProfile.issuerUrl" -o tsv)
+
+az identity federated-credential create \
+  --name backend-fed-id --identity-name <backend-uami-name> --resource-group resume-rg \
+  --issuer "$OIDC_ISSUER" --subject "system:serviceaccount:resume:backend-sa" \
+  --audience api://AzureADTokenExchange
+
+az identity federated-credential create \
+  --name postgres-fed-id --identity-name <postgres-uami-name> --resource-group resume-rg \
+  --issuer "$OIDC_ISSUER" --subject "system:serviceaccount:resume:postgres-sa" \
+  --audience api://AzureADTokenExchange
 
 az acr create --resource-group resume-rg --name <registry-name> --sku Basic
 az acr login --name <registry-name>
@@ -149,19 +178,21 @@ kubectl apply -f k8s/
 
 ## Secrets Management
 
-Secrets are stored in Azure Key Vault and injected into pods at startup via the Secrets Store CSI Driver — no credentials are stored in the cluster at any point.
+Secrets are stored in Azure Key Vault (`mohamedayman-kv`) and injected into pods at startup via the Secrets Store CSI Driver into an ephemeral `tmpfs` mount — **no credentials are stored in Git or persisted as Kubernetes `Secret` objects in etcd.**
 
-**How it works:** The CSI driver runs as a daemonset on every node. When a pod starts, the driver authenticates to Azure Key Vault using a managed identity, fetches the specified secrets, and mounts them into the pod as an ephemeral volume. A `SecretProviderClass` resource defines which vault, which secrets, and which identity to use. The secrets are also surfaced as a Kubernetes Secret object, allowing pods to consume them as standard environment variables.
+**How it works (least privilege + no `secretObjects`):**
+- Two dedicated ServiceAccounts (`backend-sa` and `postgres-sa` in `k8s/serviceaccount.yaml`) map to separate user-assigned managed identities annotated with `azure.workload.identity/client-id` and labeled `azure.workload.identity/use: "true"` on their pods.
+- Two separate `SecretProviderClass` resources (`k8s/secretproviderclass.yaml`) enforce secret scoping without creating Kubernetes `Secret` objects:
+  - `azure-keyvault-backend` → fetches **only** `DATABASE-URL` for `backend-sa`; `backend/server.js` reads it from `DATABASE_URL_FILE=/mnt/secrets/DATABASE-URL`.
+  - `azure-keyvault-postgres` → fetches **only** `POSTGRES-USER`, `POSTGRES-PASSWORD`, and `POSTGRES-DB` for `postgres-sa`; `postgres:16` reads them natively via `POSTGRES_*_FILE` from `/mnt/secrets/`.
 
-**Authentication — federated identity (OIDC):** The managed identity never uses a password. Instead, the driver presents a Kubernetes service account token to Azure AD. Azure validates the token against registered federated identity credentials — trust relationships that say "accept tokens from this cluster issuer, for this service account." If the token matches, Azure issues an access token. No secret ever exists in the chain.
-
-**`SecretProviderClass`** (`k8s/secretproviderclass.yaml`) — references the Key Vault name, managed identity client ID, tenant ID, and the list of secrets to fetch. Also defines a `secretObjects` block that maps Key Vault secret names to Kubernetes Secret keys, keeping the pod's env var references unchanged.
+**Authentication — Entra Workload Identity (OIDC):** The managed identities never use client secrets or passwords. Kubelet injects a projected ServiceAccount OIDC token, and Azure AD / Entra ID validates it against each identity's federated credential (`system:serviceaccount:resume:backend-sa` and `system:serviceaccount:resume:postgres-sa`) before issuing short-lived Key Vault access tokens.
 
 ---
 
 ## Network Security
 
-Three NetworkPolicies enforce micro-segmentation across the `resume` namespace:
+Three NetworkPolicies (`k8s/networkpolicy.yaml`) enforce micro-segmentation across the `resume` namespace:
 
 **`deny-all`** — selects all pods with an empty `podSelector: {}` and declares both `Ingress` and `Egress` policy types with no rules. This is the default-deny baseline — nothing is permitted unless an explicit allow policy exists.
 
@@ -186,7 +217,7 @@ The monitoring stack is deployed via the `kube-prometheus-stack` Helm chart into
 - **Prometheus** — scrapes metrics from all pods, nodes, and Kubernetes components on a continuous schedule. Configured with a 7-day retention window and a 1Gi persistent volume so metrics survive pod restarts.
 - **kube-state-metrics** — exposes Kubernetes object state as metrics (deployment replica counts, pod phases, resource requests/limits). This is what powers the "is my deployment healthy?" dashboards.
 - **node-exporter** — runs as a DaemonSet (one pod per node) and exposes OS-level metrics: CPU, memory, disk I/O, and network throughput.
-- **Grafana** — visualises all of the above via pre-built Kubernetes dashboards. Accessible at [grafana.k8.mohamedayman.work](https://grafana.k8.mohamedayman.work) with TLS provisioned automatically by cert-manager.
+- **Grafana** — visualises all of the above via pre-built Kubernetes dashboards. Exposed at `grafana.k8.mohamedayman.work` with TLS provisioned by cert-manager while the AKS cluster was live (prior to the production migration to ACA).
 
 **Deployment:**
 
@@ -201,9 +232,9 @@ helm install monitoring prometheus-community/kube-prometheus-stack \
   --set grafana.adminPassword="<your-password>"
 ```
 
-The `adminPassword` is intentionally excluded from `monitoring-values.yaml` and passed at install time via `--set` so no credentials are committed to the repository.
+The `adminPassword` field is intentionally omitted from `k8s/monitoring-values.yaml` and passed at install time via `--set` so no credentials or placeholders are stored in the repository.
 
-**Grafana ingress** is configured identically to the main site — NGINX ingress class, TLS via `letsencrypt-prod`, and an SSL redirect. cert-manager issues the certificate automatically once the DNS A record for `grafana.k8.mohamedayman.work` is in place.
+**Grafana ingress** is configured identically to the main site — NGINX ingress class, TLS via `letsencrypt-prod`, and an SSL redirect.
 
 **Alertmanager is disabled** — alert routing (PagerDuty, Slack, email) is out of scope for this project and would add resource overhead without benefit.
 
@@ -213,32 +244,29 @@ The `adminPassword` is intentionally excluded from `monitoring-values.yaml` and 
 
 Two GitHub Actions workflows handle the full delivery lifecycle:
 
-**CI** (`.github/workflows/ci.yaml`) — runs on every push to any branch:
-- `npm audit` — fails on high/critical dependency vulnerabilities
+**CI** (`.github/workflows/CI.yaml`) — runs on every push touching `backend/**`, `frontend/**`, or `Dockerfile`:
+- `npm audit --audit-level=high` — fails on high/critical dependency vulnerabilities
 - `npm ci` — deterministic dependency install
-- `npm test` — runs the test suite
+- `npm test` — runs the Jest test suite (`backend/tests/api.test.js`)
 
-**CD** (`.github/workflows/cd.yaml`) — triggers on successful CI run against `main`:
-1. Logs into Azure via stored credentials and authenticates to ACR
+**CD** (`.github/workflows/CD.yaml`) — triggers on successful CI run against `main`:
+1. Logs into Azure via `secrets.AZURE_CREDENTIALS` (`azure/login@v1` — distinct from AKS Workload Identity OIDC used at cluster runtime) and authenticates to ACR
 2. Builds the Docker image tagged with the commit SHA
-3. **Trivy scan** — scans the image for HIGH/CRITICAL CVEs; blocks the push if any unfixed vulnerabilities are found
+3. **Trivy scan** — scans the image for `HIGH,CRITICAL` CVEs with `ignore-unfixed: true`, blocking the push if any **fixable** HIGH or CRITICAL vulnerabilities are found (ignoring unfixed upstream CVEs)
 4. Pushes the image to ACR
 5. Sets AKS context and updates the `backend` deployment with the new image tag
 6. Verifies the rollout completes successfully
-
-The Trivy gate ensures no image with known HIGH or CRITICAL vulnerabilities is ever pushed to the registry or deployed to the cluster.
 
 ---
 
 ## Security
 
-- Secrets sourced from Azure Key Vault via Secrets Store CSI Driver — never stored in the cluster
-- Federated identity (OIDC) for Key Vault authentication — no client secrets or passwords
-- Non-root container (`USER node` in Dockerfile)
-- `npm ci` for deterministic, locked dependency installs
-- `npm audit` blocks CI on high/critical dependency vulnerabilities
-- Trivy image scan blocks deployment on HIGH/CRITICAL CVEs (unfixed only)
-- Rate limiting on `/api` at both application layer (`express-rate-limit`) and network layer (NGINX ingress annotations)
+- Secrets sourced from Azure Key Vault via Secrets Store CSI Driver directly into `tmpfs` mounts (`/mnt/secrets`) with `secretObjects` disabled — zero static credentials in Git and zero Kubernetes `Secret` objects in etcd
+- Per-workload Entra Workload Identity (OIDC) via `backend-sa` and `postgres-sa` ServiceAccounts + scoped `SecretProviderClass`es — no client secrets or passwords in the cluster
+- Non-root container (`USER node` in Dockerfile) with `npm`/`npx`/`corepack` stripped from the runtime image
+- `npm ci` for deterministic, locked dependency installs and `npm audit --audit-level=high` in CI
+- Trivy image scan blocks deployment on fixable HIGH/CRITICAL CVEs (`ignore-unfixed: true`)
+- Rate limiting at both network edge (NGINX ingress annotations) and application layer (`express-rate-limit` with `trust proxy: 1`)
 - NetworkPolicies enforce default-deny with least-privilege allow rules per pod
 - HTTP → HTTPS redirect enforced at ingress
 
@@ -247,7 +275,7 @@ The Trivy gate ensures no image with known HIGH or CRITICAL vulnerabilities is e
 ## Roadmap
 
 - [x] GitHub Actions CI/CD with security scanning (Trivy)
-- [x] Azure Key Vault via Secrets Store CSI Driver
+- [x] Azure Key Vault via Secrets Store CSI Driver (direct `tmpfs` mount, per-workload ServiceAccounts)
 - [x] Kubernetes NetworkPolicies
-- [x] Ingress-level rate limiting as a defence-in-depth layer
+- [x] Ingress + application rate limiting as defence-in-depth
 - [x] Prometheus + Grafana observability stack (kube-prometheus-stack)

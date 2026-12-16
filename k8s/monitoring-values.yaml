@@ -1,5 +1,5 @@
 grafana:
-  adminPassword: "changeme" # placeholder; override via --set or Key Vault at deploy time
+  # adminPassword intentionally omitted — pass via --set grafana.adminPassword="<password>" at install time
 
   ingress:
     enabled: true
