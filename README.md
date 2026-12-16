@@ -1,6 +1,6 @@
 # Cloud Resume — AKS Deployment
 
-A full-stack resume site deployed on Azure Kubernetes Service, built as a cloud/cloud security portfolio project. Live at [mohamedayman.work](https://mohamedayman.work).
+A full-stack resume site deployed on Azure Kubernetes Service, built as a cloud/cloud security portfolio project. Live production hosting at [mohamedayman.work](https://mohamedayman.work) was later migrated to lightweight Azure Container Apps ([`aca-cloud-resume`](https://github.com/Ninazu00/aca-cloud-resume)), while this repository preserves the full AKS security architecture and manifests.
 
 ---
 

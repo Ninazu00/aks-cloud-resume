@@ -1,5 +1,5 @@
 grafana:
-  adminPassword: "changeme"
+  adminPassword: "changeme" # placeholder; override via --set or Key Vault at deploy time
 
   ingress:
     enabled: true
