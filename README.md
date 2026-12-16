@@ -249,7 +249,7 @@ Two GitHub Actions workflows handle the full delivery lifecycle:
 - `npm ci` — deterministic dependency install
 - `npm test` — runs the Jest test suite (`backend/tests/api.test.js`)
 
-**CD** (`.github/workflows/CD.yaml`) — triggers on successful CI run against `main`:
+**CD** (`.github/workflows/CD.yaml`) — triggered manually via `workflow_dispatch` (switched from automatic deploys after migrating live hosting to ACA):
 1. Logs into Azure via `secrets.AZURE_CREDENTIALS` (`azure/login@v1` — distinct from AKS Workload Identity OIDC used at cluster runtime) and authenticates to ACR
 2. Builds the Docker image tagged with the commit SHA
 3. **Trivy scan** — scans the image for `HIGH,CRITICAL` CVEs with `ignore-unfixed: true`, blocking the push if any **fixable** HIGH or CRITICAL vulnerabilities are found (ignoring unfixed upstream CVEs)

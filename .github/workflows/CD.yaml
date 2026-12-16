@@ -1,17 +1,11 @@
 name: CD
 
 on:
-  workflow_run:
-    workflows: ["CI"]
-    branches:
-      - main
-    types:
-      - completed
+  workflow_dispatch:
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
 
     steps:
       - name: Checkout code
@@ -28,12 +22,12 @@ jobs:
 
       - name: Build image
         run: |
-          docker build -t mohamedaymanacr.azurecr.io/resume-backend:${{ github.event.workflow_run.head_sha }} .
+          docker build -t mohamedaymanacr.azurecr.io/resume-backend:${{ github.sha }} .
 
       - name: Scan image with Trivy
         uses: aquasecurity/trivy-action@master
         with:
-          image-ref: mohamedaymanacr.azurecr.io/resume-backend:${{ github.event.workflow_run.head_sha }}
+          image-ref: mohamedaymanacr.azurecr.io/resume-backend:${{ github.sha }}
           format: table
           exit-code: 1
           severity: HIGH,CRITICAL
@@ -41,7 +35,7 @@ jobs:
 
       - name: Push image
         run: |
-          docker push mohamedaymanacr.azurecr.io/resume-backend:${{ github.event.workflow_run.head_sha }}
+          docker push mohamedaymanacr.azurecr.io/resume-backend:${{ github.sha }}
 
       - name: Set AKS context
         uses: azure/aks-set-context@v3
@@ -52,7 +46,7 @@ jobs:
       - name: Update deployment image
         run: |
           kubectl set image deployment/backend \
-            backend=mohamedaymanacr.azurecr.io/resume-backend:${{ github.event.workflow_run.head_sha }} \
+            backend=mohamedaymanacr.azurecr.io/resume-backend:${{ github.sha }} \
             -n resume
 
       - name: Verify rollout
